@@ -431,6 +431,9 @@ def build_video(ctx):
     return [lambda sid=sid, cat=cat, name=name: {"id": sid, "name": name, "items": yt_popular(cat)} for sid, cat, name in VIDEO_CATS]
 
 
+HANGUL = re.compile(r"[\uac00-\ud7a3]")
+
+
 def build_shorts(ctx):
     def run():
         key_ = os.environ.get("YT_API_KEY")
@@ -439,22 +442,53 @@ def build_shorts(ctx):
         after = (NOW - dt.timedelta(days=2)).astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         q = {"part": "snippet", "type": "video", "videoDuration": "short", "regionCode": "KR", "relevanceLanguage": "ko",
              "order": "viewCount", "publishedAfter": after, "maxResults": "50", "key": key_ or "x"}
-        found = parse_youtube_search(fetch(YT + "search?" + urllib.parse.urlencode(q), "yt_shorts_search.json"))
-        ids = [x["u"].split("v=")[-1] for x in found]
+        # 검색 두 번(최대 100개) → 제목에 한글이 있는 영상만 골라요 (외국 영상이 많이 섞여서)
+        found, token = [], None
+        for page in (1, 2):
+            if token:
+                q["pageToken"] = token
+            try:
+                text = fetch(YT + "search?" + urllib.parse.urlencode(q), "yt_shorts_search.json" if page == 1 else "yt_shorts_search2.json")
+            except Exception:
+                if page == 1:
+                    raise
+                break
+            found += parse_youtube_search(text)
+            token = json.loads(text).get("nextPageToken")
+            if not token:
+                break
+        ko = [x for x in found if HANGUL.search(x["t"])]
+        if len(ko) < 10:        # 한국어 영상이 너무 적으면 나머지도 뒤에 붙여요
+            ko += [x for x in found if not HANGUL.search(x["t"])]
+        ids = []
+        for x in ko:
+            vid = x["u"].split("v=")[-1]
+            if vid not in ids:
+                ids.append(vid)
+        ids = ids[:100]
         if not ids:
             return []
-        # 조회수를 붙이려고 한 번 더 물어봐요 (1단위)
-        q2 = {"part": "snippet,statistics", "id": ",".join(ids), "maxResults": "50", "key": key_ or "x"}
-        items = parse_youtube(fetch(YT + "videos?" + urllib.parse.urlencode(q2), "yt_shorts_videos.json"))
+        # 조회수를 붙이려고 한 번 더 물어봐요 (50개씩, 1단위)
+        items = []
+        for i in range(0, len(ids), 50):
+            q2 = {"part": "snippet,statistics", "id": ",".join(ids[i:i + 50]), "maxResults": "50", "key": key_ or "x"}
+            items += parse_youtube(fetch(YT + "videos?" + urllib.parse.urlencode(q2), "yt_shorts_videos.json" if i == 0 else "yt_shorts_videos2.json"))
+        seen = set()
+        uniq = []
         for x in items:
+            if x["u"] in seen:
+                continue
+            seen.add(x["u"])
             x["u"] = x["u"].replace("watch?v=", "shorts/")
+            uniq.append(x)
+
         def views(x):
             m = re.search(r"▶ ([\d,]+)", x.get("s", ""))
             return int(m.group(1).replace(",", "")) if m else 0
-        items.sort(key=views, reverse=True)
-        return items
+        uniq.sort(key=lambda x: (1 if HANGUL.search(x["t"]) else 0, views(x)), reverse=True)
+        return uniq[:MAX]
     return [lambda: {"id": "now", "name": L("최근 2일 짧은 영상", "Short videos, last 2 days", "近2天短视频", "直近2日のショート動画"),
-                     "source": L("YouTube Data API (4분 이하 영상, 조회수 순)", "YouTube Data API (under 4 min, by views)", "YouTube Data API（4分钟以下，按播放量）", "YouTube Data API（4分以下・再生回数順）"),
+                     "source": L("YouTube Data API (한국어 제목, 4분 이하 영상, 조회수 순)", "YouTube Data API (Korean titles, under 4 min, by views)", "YouTube Data API（韩语标题，4分钟以下，按播放量）", "YouTube Data API（韓国語タイトル・4分以下・再生回数順）"),
                      "items": run(), "every_h": 2}]
 
 
