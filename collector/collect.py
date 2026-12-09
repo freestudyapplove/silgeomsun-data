@@ -8,6 +8,8 @@ GitHub Actions 가 15분마다 이 파일을 실행해요.
 필요한 비밀값(GitHub → Settings → Secrets and variables → Actions):
   YT_API_KEY  : 유튜브 Data API 키 (없으면 동영상·유튜브 뮤직 칸은 건너뜀)
   KOBIS_KEY   : 영화진흥위원회 오픈API 키 (없으면 영화 탭은 건너뜀)
+  ALADIN_KEY  : 알라딘 TTB 키 (없으면 책 탭은 건너뜀)
+  KOPIS_KEY   : 공연예술통합전산망(KOPIS) 서비스키 (없으면 공연 탭은 건너뜀)
 """
 import datetime as dt
 import json
@@ -239,6 +241,53 @@ def parse_wiki(json_text):
     return items
 
 
+def parse_aladin(text):
+    text = text.strip().rstrip(";")
+    j = json.loads(text)
+    if j.get("errorCode"):
+        raise RuntimeError("aladin error %s" % j.get("errorMessage", j.get("errorCode")))
+    items = []
+    for b in j.get("item", []):
+        if not b.get("title"):
+            continue
+        author = re.sub(r"\s*\([^)]*\)", "", b.get("author", "")).strip(" ,")
+        if len(author) > 24:
+            author = author[:22] + "…"
+        x = {"t": clean(b["title"]), "q": clean(b["title"]).split(" - ")[0],
+             "s": " · ".join([v for v in [author, b.get("publisher", "")] if v])}
+        if b.get("link"):
+            x["u"] = b["link"].replace("&amp;", "&").replace("http://", "https://")
+        if b.get("cover"):
+            x["img"] = b["cover"].replace("http://", "https://")
+        items.append(x)
+    return items
+
+
+def parse_kopis(xml_text):
+    root = ET.fromstring(xml_text)
+    items = []
+    for b in root.iter():
+        if b.tag.split("}")[-1] != "boxof":
+            continue
+        f = {c.tag.split("}")[-1]: (c.text or "").strip() for c in b}
+        name = clean(f.get("prfnm", ""))
+        if not name:
+            continue
+        x = {"t": name, "q": name, "s": " · ".join([v for v in [f.get("prfplcnm", ""), f.get("prfpd", "")] if v])}
+        if f.get("poster", "").startswith(("http", "/")):
+            p = f["poster"]
+            if p.startswith("/"):
+                p = "https://www.kopis.or.kr" + p
+            x["img"] = p.replace("http://", "https://")
+        try:
+            x["_r"] = int(f.get("rnum", "0"))
+        except ValueError:
+            x["_r"] = 999
+        items.append(x)
+    items.sort(key=lambda x: x.pop("_r"))
+    return items
+
+
 FOOD_WORDS = ["맛집", "레시피", "메뉴", "신메뉴", "음식", "요리", "먹방", "디저트", "케이크", "빵", "베이커리", "카페",
               "커피", "라면", "치킨", "피자", "버거", "햄버거", "떡볶이", "김밥", "초밥", "스시", "마라", "탕후루",
               "두쫀쿠", "쿠키", "아이스크림", "과자", "편의점", "도시락", "뷔페", "고기", "삼겹살", "국밥", "냉면",
@@ -382,6 +431,79 @@ def build_video(ctx):
     return [lambda sid=sid, cat=cat, name=name: {"id": sid, "name": name, "items": yt_popular(cat)} for sid, cat, name in VIDEO_CATS]
 
 
+def build_shorts(ctx):
+    def run():
+        key_ = os.environ.get("YT_API_KEY")
+        if not key_ and not FIXTURES:
+            raise RuntimeError("no YT_API_KEY")
+        after = (NOW - dt.timedelta(days=2)).astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        q = {"part": "snippet", "type": "video", "videoDuration": "short", "regionCode": "KR", "relevanceLanguage": "ko",
+             "order": "viewCount", "publishedAfter": after, "maxResults": "50", "key": key_ or "x"}
+        found = parse_youtube_search(fetch(YT + "search?" + urllib.parse.urlencode(q), "yt_shorts_search.json"))
+        ids = [x["u"].split("v=")[-1] for x in found]
+        if not ids:
+            return []
+        # 조회수를 붙이려고 한 번 더 물어봐요 (1단위)
+        q2 = {"part": "snippet,statistics", "id": ",".join(ids), "maxResults": "50", "key": key_ or "x"}
+        items = parse_youtube(fetch(YT + "videos?" + urllib.parse.urlencode(q2), "yt_shorts_videos.json"))
+        for x in items:
+            x["u"] = x["u"].replace("watch?v=", "shorts/")
+        def views(x):
+            m = re.search(r"▶ ([\d,]+)", x.get("s", ""))
+            return int(m.group(1).replace(",", "")) if m else 0
+        items.sort(key=views, reverse=True)
+        return items
+    return [lambda: {"id": "now", "name": L("최근 2일 짧은 영상", "Short videos, last 2 days", "近2天短视频", "直近2日のショート動画"),
+                     "source": L("YouTube Data API (4분 이하 영상, 조회수 순)", "YouTube Data API (under 4 min, by views)", "YouTube Data API（4分钟以下，按播放量）", "YouTube Data API（4分以下・再生回数順）"),
+                     "items": run(), "every_h": 2}]
+
+
+def aladin(qtype):
+    key_ = os.environ.get("ALADIN_KEY")
+    if not key_ and not FIXTURES:
+        raise RuntimeError("no ALADIN_KEY")
+    q = {"ttbkey": key_ or "x", "QueryType": qtype, "MaxResults": "50", "start": "1", "SearchTarget": "Book",
+         "output": "js", "Version": "20131101", "Cover": "Mid"}
+    return parse_aladin(fetch("https://www.aladin.co.kr/ttb/api/ItemList.aspx?" + urllib.parse.urlencode(q), "aladin_%s.json" % qtype))
+
+
+def build_book(ctx):
+    return [
+        lambda: {"id": "best", "name": L("베스트셀러", "Bestsellers", "畅销书", "ベストセラー"), "items": aladin("Bestseller")},
+        lambda: {"id": "new", "name": L("주목할 신간", "Notable new", "新书推荐", "注目の新刊"), "items": aladin("ItemNewSpecial")},
+    ]
+
+
+SHOW_CATS = [
+    ("all", "", L("전체", "All", "全部", "すべて")),
+    ("musical", "GGGA", L("뮤지컬", "Musicals", "音乐剧", "ミュージカル")),
+    ("play", "AAAA", L("연극", "Plays", "话剧", "演劇")),
+    ("concert", "CCCD", L("콘서트", "Concerts", "演唱会", "コンサート")),
+    ("classic", "CCCA", L("클래식", "Classical", "古典音乐", "クラシック")),
+]
+
+
+def kopis(cat):
+    key_ = os.environ.get("KOPIS_KEY")
+    if not key_ and not FIXTURES:
+        raise RuntimeError("no KOPIS_KEY")
+    end = NOW - dt.timedelta(days=1)
+    start = end - dt.timedelta(days=6)
+    # 안내서 버전에 따라 이름이 달라서 두 방식을 함께 보내요 (모르는 값은 무시돼요)
+    q = {"service": key_ or "x", "stdate": start.strftime("%Y%m%d"), "eddate": end.strftime("%Y%m%d"),
+         "ststype": "week", "date": end.strftime("%Y%m%d")}
+    if cat:
+        q["catecode"] = cat
+    items = parse_kopis(fetch("https://www.kopis.or.kr/openApi/restful/boxoffice?" + urllib.parse.urlencode(q), "kopis_%s.xml" % (cat or "all")))
+    if not items:
+        raise RuntimeError("kopis empty")
+    return items
+
+
+def build_show(ctx):
+    return [lambda sid=sid, cat=cat, name=name: {"id": sid, "name": name, "items": kopis(cat)} for sid, cat, name in SHOW_CATS]
+
+
 def build_music(ctx):
     return [
         lambda: {"id": "apple", "name": L("애플 뮤직", "Apple Music", "Apple Music", "Apple Music"),
@@ -472,6 +594,9 @@ TABS = {
     "music": (build_music, 3, L("Apple Music · YouTube", "Apple Music · YouTube", "Apple Music · YouTube", "Apple Music · YouTube"), ""),
     "movie": (build_movie, 3, L("영화진흥위원회 영화관입장권통합전산망", "KOBIS (Korean Film Council)", "韩国电影振兴委员会 KOBIS", "韓国映画振興委員会 KOBIS"), "https://www.kobis.or.kr/"),
     "wiki": (build_wiki, 3, L("위키백과 조회수 (Wikimedia)", "Wikipedia pageviews (Wikimedia)", "维基百科浏览量（Wikimedia）", "ウィキペディア閲覧数（Wikimedia）"), "https://ko.wikipedia.org/"),
+    "shorts": (build_shorts, 0, L("YouTube 짧은 영상 (4분 이하)", "YouTube short videos (under 4 min)", "YouTube 短视频（4分钟以下）", "YouTube ショート動画（4分以下）"), "https://m.youtube.com/shorts"),
+    "book": (build_book, 3, L("도서 DB 제공 : 알라딘 인터넷서점(www.aladin.co.kr)", "Book data: Aladin (www.aladin.co.kr)", "图书数据：阿拉丁书店 (www.aladin.co.kr)", "書籍データ：アラジン (www.aladin.co.kr)"), "https://www.aladin.co.kr/"),
+    "show": (build_show, 3, L("공연예술통합전산망(KOPIS) 예매상황판 · 지난 7일", "KOPIS ticket sales board · last 7 days", "韩国演出艺术综合电算网 KOPIS · 近7天", "KOPIS 予約状況 · 直近7日"), "https://www.kopis.or.kr/"),
     "food": (build_food, 0, L("Google 트렌드 · Google 뉴스 · YouTube", "Google Trends · Google News · YouTube", "Google 趋势 · Google 新闻 · YouTube", "Google トレンド · Google ニュース · YouTube"), ""),
 }
 
@@ -504,7 +629,7 @@ def main(only=None):
     state = load_json(STATE_FILE, {})
     ctx = {"state": state}
     report = []
-    order = ["trend", "news", "video", "music", "movie", "wiki", "food"]   # trend 가 food 보다 먼저
+    order = ["trend", "news", "video", "shorts", "music", "movie", "book", "wiki", "food", "show"]   # trend 가 food 보다 먼저
     for tab in order:
         if only and tab not in only:
             continue
