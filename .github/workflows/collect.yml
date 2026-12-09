@@ -1,0 +1,38 @@
+# 15분마다 순위를 모아서 docs/data 에 저장해요.
+name: collect
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"    # 15분마다 (GitHub 사정으로 몇 분 늦을 수 있어요)
+  workflow_dispatch: {}       # Actions 화면에서 'Run workflow' 버튼으로 바로 실행
+
+permissions:
+  contents: write
+
+concurrency:
+  group: collect
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 순위 모으기
+        env:
+          YT_API_KEY: ${{ secrets.YT_API_KEY }}
+          KOBIS_KEY: ${{ secrets.KOBIS_KEY }}
+        run: python collector/collect.py
+      - name: 저장하기
+        run: |
+          git config user.name "silgeomsun-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/data state
+          if git diff --cached --quiet; then echo "바뀐 것 없음"; exit 0; fi
+          git commit -m "순위 업데이트 $(TZ=Asia/Seoul date '+%m/%d %H:%M')"
+          git pull --rebase --autostash || true
+          git push
