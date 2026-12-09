@@ -247,8 +247,19 @@ FOOD_WORDS = ["맛집", "레시피", "메뉴", "신메뉴", "음식", "요리", 
 
 
 def is_food(item):
-    text = item.get("t", "") + " " + " ".join(n.get("t", "") for n in item.get("news", []))
-    return any(w.lower() in text.lower() for w in FOOD_WORDS)
+    # 검색어 자체에 음식 낱말이 있을 때만 (관련 기사까지 보면 엉뚱한 검색어가 섞여요)
+    text = item.get("t", "").lower()
+    return any(w.lower() in text for w in FOOD_WORDS)
+
+
+def traffic_num(item):
+    """'🔍 20,000+' / '2만+' / '5K+' → 숫자"""
+    s = (item.get("s") or "").replace(",", "")
+    m = re.search(r"([\d.]+)\s*(만|천|K|k|M)?", s)
+    if not m:
+        return 0
+    n = float(m.group(1))
+    return int(n * {"만": 10000, "천": 1000, "K": 1000, "k": 1000, "M": 1000000}.get(m.group(2), 1))
 
 
 # ───────────────────────── 순위 변동 ─────────────────────────
@@ -301,7 +312,24 @@ def gnews(path, name):
 
 
 def build_trend(ctx):
-    return [lambda: {"id": "now", "name": L("지금", "Now", "现在", "今"), "items": trend_items(ctx)}]
+    return [
+        lambda: {"id": "now", "name": L("지금", "Now", "现在", "今"), "items": trend_items(ctx)},
+        # 구글 트렌드는 한 번에 10개 정도만 줘서, 최근 24시간에 떴던 검색어를 검색량 순으로 모아 보여 줘요
+        lambda: {"id": "day", "name": L("오늘 24시간", "Last 24h", "近24小时", "24時間"), "items": trend_day(ctx), "nochange": True},
+    ]
+
+
+def trend_day(ctx):
+    hist = ctx["state"].get("trend_hist", {})
+    cutoff = (NOW - dt.timedelta(hours=24)).isoformat(timespec="minutes")
+    rows = [h for h in hist.values() if h["last"] >= cutoff]
+    rows.sort(key=lambda h: (traffic_num(h["item"]), h["last"]), reverse=True)
+    out = []
+    for h in rows[:MAX]:
+        x = dict(h["item"])
+        x.pop("ch", None); x.pop("d", None); x.pop("since", None)
+        out.append(x)
+    return out
 
 
 def trend_items(ctx):
@@ -424,7 +452,7 @@ def build_food(ctx):
         return parse_youtube_search(fetch(YT + "search?" + urllib.parse.urlencode(q), "yt_food.json"))
 
     return [
-        lambda: {"id": "search", "name": L("음식 검색어", "Food searches", "美食热搜", "グルメ検索"), "items": from_trends(),
+        lambda: {"id": "search", "name": L("음식 검색어", "Food searches", "美食热搜", "グルメ検索"), "items": from_trends(), "allow_empty": True,
                  "source": L("Google 트렌드 (최근 48시간 중 음식 관련)", "Google Trends (food-related, last 48h)", "Google 趋势（近48小时美食相关）", "Google トレンド（直近48時間のグルメ関連）")},
         lambda: {"id": "news", "name": L("음식 뉴스", "Food news", "美食新闻", "グルメニュース"),
                  "source": L("Google 뉴스", "Google News", "Google 新闻", "Google ニュース"),
@@ -498,13 +526,18 @@ def main(only=None):
                     secs.append(old_secs[sid])
                     continue
                 items = sec["items"][:MAX]
-                if not items and sid in old_secs:
+                allow_empty = sec.pop("allow_empty", False)
+                if not items and sid in old_secs and not allow_empty:
                     raise RuntimeError("empty")
-                fixed = sec.pop("fixed", False)
+                nochange = sec.pop("nochange", False)
+                fixed = sec.pop("fixed", False) or nochange
                 prev = old_secs.get(sid, {}).get("items")
                 if fixed:      # 하루 자료는 같은 날 다시 받아도 변동 표시를 유지해요
                     prev = None
                 sec["items"] = apply_changes(tab, sid, items, prev, state)
+                if nochange:     # 모아 보기 칸은 ▲▼ 표시를 하지 않아요
+                    for x in sec["items"]:
+                        x.pop("ch", None); x.pop("d", None)
                 if every:
                     state.setdefault("last_run", {})[tab + "/" + sid] = NOW.isoformat(timespec="minutes")
                 secs.append(sec)
